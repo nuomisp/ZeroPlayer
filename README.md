@@ -1,62 +1,53 @@
 # ZeroPlayer
 
-**ZeroPlayer** 是一款面向 Windows 11 的纯原生 **C++20 零闪烁热驻留媒体播放器与 GPU 看图工具**。基于 Win32 / DWM + Direct2D / DirectWrite + C++/WinRT + 动态加载 `libmpv`（`vo=gpu-next` + `d3d11va` + DirectFlip），彻底消除传统 Windows 播放器冷启动黑框闪烁、双显卡笔记本唤醒卡顿 1–2 秒、暂停恢复音频断流以及重型 UI 框架拖慢首帧的问题。
+**ZeroPlayer** 是一个 Windows x64 视频播放器和看图工具，适合快速打开本地素材、筛选录屏和并排审片。界面使用原生 C++20、Win32 和 Direct2D，播放由 libmpv 提供。
 
----
+- **打开与热驻留**：播放器通常会等 libmpv 报告开始呈现画面后再显示窗口，以减少启动黑框。慢文件有超时兜底。按 `Esc` 收起窗口后，进程继续驻留以便下次重用，约 30 秒后请求 Windows 收缩工作集。打开延迟和后台占用取决于文件、磁盘、显卡和驱动。
+- **素材审阅**：`Ctrl+Shift+O` 并排打开第二份素材，`Ctrl+V` 查看剪贴板截图或打开媒体直链，`Del` 尝试将本地文件移入 Windows 回收站后切到下一项。
+- **播放控制**：短视频按方向键按时长比例跳转，长按快进或倒放，按住 `Shift` 拖动进度条微调。支持双字幕、系统媒体卡片以及可选的 [COM / Python 接口](sdk/README.md)。
+- **渲染**：使用 libmpv 的 `gpu-next` / D3D11。视频、HDR 和图片格式的可用性取决于 libmpv 构建与驱动。RTX VSR 开关向驱动请求超分，实际处理取决于显卡与驱动设置。
 
-## 核心架构与特性
+## 下载与试用
 
-- **零闪烁首帧门控（Zero-Flash First-Frame Gate）**：利用 `DWMWA_CLOAK` 在后台先完成解码、画幅贴合与 D3D11 SwapChain `ResizeBuffers` 稳定提交，**首帧像素真正上屏后才解除遮盖**，消除冷启动与跨画幅切换时的白框/黑闪/拉伸跳变。
-- **`< 20ms` 隐形热驻留（0% CPU / 零托盘打扰）**：按 `Esc` 或关闭按钮秒退回热待机，30 秒后自动释放缩略图缓存并收缩工作集（Working Set）；默认**不占任务栏、不留托盘图标**，下次双击任意视频/图片直接通过 `WM_COPYDATA` 唤醒已预热的 D3D11 + WASAPI 管线实现手机级秒开。
-- **原生 Win11 Fluent Direct2D 悬浮界面**：
-  - 独立逐像素透明分层浮层（`UpdateLayeredWindow` + Direct2D + `Segoe Fluent Icons` / `Segoe UI Variable Text`），贴底保留 `2px` 256 级亚像素抗锯齿微光进度线，控制栏中置关闭与核心交互，遵循费茨定律最短鼠标动线。
-  - **按需懒加载面板 & 零解码缩略图**：首帧期零面板开销；选集与图集面板虚拟化渲染，直接复用 Windows Explorer `IShellItemImageFactory` (`SIIGBF_INCACHEONLY`) 系统缓存缩略图，不抢占任何视频解码算力。
-- **极度顺手的直觉操控**：
-  - **防误触分区点击**：主画面 `~80%` 区域快速连点仅切换播放/暂停（绝不误触放大缩小）；窗口顶部自适应热区（`22%` 高度，`46–132 DIP`）`240ms` 快速双击切换全屏；最大化（拖至屏幕顶端 Aero Snap）状态下双击秒退无冗长系统缩放动画。
-  - **左右对称长按 `2.5x` 快进 / 丝滑倒放**：按住画面右半侧（或长按 `→`）触发 `»2.5x` 倍速快进；按住画面左半侧（或长按 `←`）触发帧门控自适应 `«2.5x` 丝滑倒放，松手即刻恢复。
-  - **短视频自适应百分比步进**：总长 `< 50s` 的短视频按方向键 `←` / `→` 或进度条滚轮时，自动按 **总时长 `10%`** 精确步进（告别固定 5 秒一下跳完短视频）；长视频平滑封顶 `5s`。
-  - **帧级跟手进度条 + `Shift` 5 倍微调**：采用在途门控（In-Flight Gated）`absolute+exact` 精确跳转，摆脱 GOP 关键帧吸附顿挫；大窗/全屏自动拓宽控制栏行程（最高 `1080 DIP`），按住 `Shift` 拖拽即可进入 **`5×` 阻尼逐帧微调**，短视频与拖拽态自动显示 `0.1s` 十分位时间，且暂停状态下拖拽绝不擅自恢复播放。
-- **全格式视频 / 音频 / HDR 看图二合一 & 素材审阅工具箱**：
-  - 支持主流视频（MP4/MKV/MOV/AVI/WebM/TS/HEVC/AV1 等）、无损音频（FLAC/APE/WAV/DSD/Opus 等）及次世代/HDR 图片（JPG/PNG/WebP/AVIF/JXL/HEIC/EXR/HDR/GIF/APNG），内置 `gpu-next` HDR 色调映射与ICC色彩管理；看图与看视频智能隔离文件夹列表，看图模式下左右边缘 `14%` 悬浮大箭头一键翻页。
-  - **高效素材筛选**：`Del` 安全核对文件身份并移入 Windows 回收站后自动切下一项；`Ctrl+V` 零落盘内存流直接查看剪贴板截图或打开直链/HLS；`Ctrl+C` 复制原尺寸 24 位 RGB 帧画面；支持 **NVIDIA RTX Video Super Resolution (VSR) 2× 超分**、双字幕同屏、双窗口并排对比（`Ctrl+Shift+O`）、鼠标穿透置顶画中画（`Ctrl+Alt+P`）、Windows SMTC 媒体中心卡片及可选 COM / Python 本机扩展接口（详见 [sdk/README.md](sdk/README.md)）。
+1. 在 [GitHub Releases](https://github.com/nuomisp/ZeroPlayer/releases/latest) 下载 Win64 压缩包并完整解压。包里有编译好的 `ZeroPlayer.exe`。
+2. 如果已有可信来源的 x64 `libmpv-2.dll`，放到 EXE 同目录，运行 `ZeroPlayer.exe` 就能打开或拖入素材。也可以双击 `Try ZeroPlayer.bat`。当 DLL 缺失时，启动脚本会先询问，再从 [shinchiro 的 20261209 版](https://github.com/shinchiro/mpv-winbuild-cmake/releases/tag/20261209) 下载固定的 x64 压缩包，核对 SHA-256 后才解压并安装 DLL。
+3. Windows 10 / 11 x64 可用。自动下载流程需要 Windows 的 `tar.exe` 支持 7z。GitHub Release 同时提供 Win64 ZIP 的 SHA-256 校验文件。
 
----
+试用流程只准备 DLL 和打开播放器。独显偏好、加入 Windows 默认应用候选项、主动预热都需要另行选择。正常播放后按 `Esc` 会收起并驻留，按 `Shift+Esc` 可完全退出。
 
-## 快速开始（一键配置与编译）
+## 从源码编译
 
-### 环境要求
-- **操作系统**：Windows 10 / Windows 11 x64（推荐 Windows 11 22H2+ 以获得完整圆角、DWM Cloak 与 Fluent 字体体验）
-- **运行依赖**：x64 版 `libmpv-2.dll`（Client API v2.x，可由脚本自动检测或下载）
-- **从源码编译**（可选）：Visual Studio 2022+（勾选“使用 C++ 的桌面开发”及 Windows 10/11 SDK 含 C++/WinRT）
+安装 Visual Studio 2022 或更新版本的「使用 C++ 的桌面开发」工作负载和含 C++/WinRT 的 Windows SDK。在仓库根目录运行：
 
-### 方式一：PowerShell 一键自动配置 + 编译（推荐）
-
-在仓库根目录打开 PowerShell 运行：
-
-```powershell
-# 自动查找本机 mpv/mpv.net 或从官方源下载最新 x64 libmpv-2.dll，并调用 MSVC 编译 dist\ZeroPlayer.exe
-powershell -ExecutionPolicy Bypass -File .\setup.ps1
-
-# （可选）一键绑定高性能独显（解决双显卡笔记本首开延迟并激活 RTX 超分）、注册默认播放器关联并启动后台热驻留
-powershell -ExecutionPolicy Bypass -File .\setup.ps1 -RegisterSystem -StartDaemon
+```bat
+build.bat
 ```
 
-### 方式二：手动编译（`build.bat` 或 `CMake`）
+或在 Visual Studio 生成器下使用 CMake：
 
-1. 运行 `build.bat`（自动通过 `vswhere` 定位 MSVC x64 工具链并输出 `dist\ZeroPlayer.exe`）：
-   ```bat
-   build.bat
-   ```
-   或者使用 CMake：
-   ```bat
-   cmake -B build -A x64
-   cmake --build build --config Release
-   ```
-2. 将 x64 版 `libmpv-2.dll` 放入 `dist\` 目录（与 `ZeroPlayer.exe` 同级），或设置环境变量 `ZEROPLAYER_LIBMPV` 指向 `libmpv-2.dll`（若本机已安装 `mpv.net` / Scoop `mpv`，程序也会自动探测复用）。
+```bat
+cmake -B build -A x64
+cmake --build build --config Release
+```
 
-> **提示**：若后台已有热驻留的 `ZeroPlayer.exe` 正在运行，重新编译前请先执行 `dist\ZeroPlayer.exe --quit` 或在窗口内按 `Shift + Esc` 完全退出，避免 `LNK1104` 文件占用。
+使用 `build.bat` 时，将 x64 `libmpv-2.dll` 放在 `dist\ZeroPlayer.exe` 旁，或在构建后运行：
 
----
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1 -SkipBuild -DownloadLibMpv
+```
+
+### 可选的 Windows 设置
+
+按需给 `setup.ps1 -SkipBuild` 添加参数。有本地 DLL 时会使用现有文件。
+
+| 参数 | 效果 |
+| --- | --- |
+| `-PreferHighPerformanceGpu` | 为当前用户请求此 EXE 使用高性能显卡 |
+| `-RegisterAssociations` | 把 ZeroPlayer 加到 Windows「打开方式」和默认应用候选项，打开设置页供你选择 |
+| `-StartDaemon` | 为本次会话启动后台热驻留 |
+| `-RegisterSystem` | 旧参数，同时启用独显偏好和注册候选项 |
+
+登录 Windows 时自动预热可在播放器右键菜单里单独开启。
 
 ## 快捷键与手势速查
 
@@ -80,7 +71,7 @@ powershell -ExecutionPolicy Bypass -File .\setup.ps1 -RegisterSystem -StartDaemo
 | **`Ctrl + Shift + O`** | 打开并排双窗口同步对比素材（按住 `Shift` 从资源管理器打开也可多开） |
 | **`Ctrl + Alt + P`** | 切换置顶 `70%` 半透明鼠标穿透画中画模式（再按一次或点临时托盘恢复） |
 | **`Del`** | 安全核对文件句柄身份后将当前文件移入 Windows 回收站并自动切至下一项 |
-| **`Esc`** | 退出全屏，或秒收起窗口退回 `0% CPU` 热驻留待机 |
+| **`Esc`** | 退出全屏，或收起窗口并退回热驻留 |
 | **`Shift + Esc` / `Ctrl + Q`** | 彻底退出进程（含后台驻留实例） |
 
 ### 命令行参数
@@ -115,7 +106,8 @@ ZeroPlayer/
 ├── sdk/
 │   ├── zeroplayer.py        # Python 本机扩展客户端封装
 │   └── README.md            # 本机 COM 扩展接口协议与二次开发文档
-├── setup.ps1                # PowerShell 一键拉取/探测 libmpv、编译与系统配置脚本
+├── setup.ps1                # PowerShell 编译、固定版本下载与可选系统配置
+├── Try ZeroPlayer.bat         # Windows 发布包的试用入口
 ├── build.bat                # 零依赖 MSVC x64 单命令构建脚本
 ├── CMakeLists.txt           # 标准 CMake 构建配置
 └── .github/workflows/       # GitHub Actions 自动编译与 Release 打包工作流

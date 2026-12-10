@@ -8,6 +8,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: windows-latest
@@ -29,19 +32,75 @@ jobs:
         run: |
           New-Item -ItemType Directory -Path release_pkg -Force | Out-Null
           Copy-Item dist\ZeroPlayer.exe release_pkg\
-          Copy-Item setup.ps1, README.md, LICENSE release_pkg\
+          Copy-Item setup.ps1, 'Try ZeroPlayer.bat', README.md, LICENSE release_pkg\
           Copy-Item sdk release_pkg\sdk -Recurse
-          Compress-Archive -Path release_pkg\* -DestinationPath ZeroPlayer-win64.zip -Force
+          $version = Select-String -Path CMakeLists.txt -Pattern 'project\(ZeroPlayer VERSION (\d+\.\d+\.\d+) ' |
+            ForEach-Object { $_.Matches[0].Groups[1].Value }
+          if (-not $version) { throw 'Missing ZeroPlayer version' }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw "Release tag $env:GITHUB_REF_NAME does not match version $version"
+          }
+          $zip = "ZeroPlayer-v$version-Win64.zip"
+          Compress-Archive -Path release_pkg\* -DestinationPath $zip -Force
+          $sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
+          "$sha256  $zip" | Set-Content -LiteralPath "$zip.sha256" -Encoding ascii
+
+      - name: Verify opt-in dependency setup
+        shell: powershell
+        run: |
+          $setup = Join-Path $PWD 'release_pkg\setup.ps1'
+          $dll = Join-Path $PWD 'release_pkg\libmpv-2.dll'
+          try {
+            & $setup -SkipBuild
+            throw 'Missing DLL should require an explicit download request.'
+          } catch {
+            if ($_.Exception.Message -notlike '*explicitly rerun with -DownloadLibMpv*') { throw }
+          }
+
+          # An altered download must fail before a DLL can be installed.
+          function Invoke-WebRequest {
+            param($Uri, $OutFile, [switch]$UseBasicParsing, $TimeoutSec)
+            Set-Content -LiteralPath $OutFile -Value 'altered archive'
+          }
+          try {
+            & $setup -SkipBuild -DownloadLibMpv
+            throw 'A mismatched archive was accepted.'
+          } catch {
+            if ($_.Exception.Message -notlike 'SHA-256 mismatch*') { throw }
+          } finally {
+            Remove-Item Function:\Invoke-WebRequest
+          }
+          if (Test-Path -LiteralPath $dll) { throw 'A DLL was installed from an altered archive.' }
+          & $setup -SkipBuild -DownloadLibMpv
+          if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) { throw 'Verified DLL is missing.' }
+          $hash = (Get-FileHash -LiteralPath $dll).Hash
+          & $setup -SkipBuild
+          if ((Get-FileHash -LiteralPath $dll).Hash -ne $hash) { throw 'An existing DLL was overwritten.' }
 
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
         with:
           name: ZeroPlayer-win64
-          path: ZeroPlayer-win64.zip
+          path: |
+            ZeroPlayer-*-Win64.zip
+            ZeroPlayer-*-Win64.zip.sha256
+          if-no-files-found: error
 
-      - name: Publish GitHub Release on Tag
-        if: startsWith(github.ref, 'refs/tags/v')
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified package
+        uses: actions/download-artifact@v4
+        with:
+          name: ZeroPlayer-win64
+      - name: Publish Release assets
         uses: softprops/action-gh-release@v2
         with:
-          files: ZeroPlayer-win64.zip
-          generate_release_notes: true
+          files: |
+            ZeroPlayer-*-Win64.zip
+            ZeroPlayer-*-Win64.zip.sha256
+          fail_on_unmatched_files: true
