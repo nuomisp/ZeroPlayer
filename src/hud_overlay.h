@@ -49,6 +49,7 @@ inline D2D1_COLOR_F GetFluentDarkAccentColor() {
 enum class HudAction {
     None = 0,
     TogglePlay,
+    OpenClipEditor,
     PrevFile,
     NextFile,
     SeekRatio,
@@ -73,6 +74,7 @@ struct PlayerHudState {
     bool playing = false;
     bool paused = false;
     bool hasFile = false;
+    bool canClip = false;
     bool isStaticImage = false;
     bool isHdr = false;
     bool muted = false;
@@ -666,6 +668,7 @@ private:
     RECT rcNext_{};
     RECT rcSpeed_{};
     RECT rcPlaylist_{};
+    RECT rcClip_{};
     RECT rcMute_{};
     RECT rcPin_{};
     RECT rcMin_{};
@@ -854,7 +857,7 @@ private:
         const float speedWidth = state_.isStaticImage ? 48.0f : (wcslen(speedText) > 3 ? 52.0f : 36.0f);
         bool showVolume = !state_.muted && (hoverButton == 3 || GetTickCount64() < volumeRevealUntilTick_);
         auto layout = player_layout::arrangeToolbar(w / s, state_.isStaticImage,
-            state_.playlistCount > 1, speedWidth, showVolume);
+            state_.playlistCount > 1, speedWidth, showVolume, state_.canClip);
         auto rect = [&](player_layout::Slot slot) -> RECT {
             if (!slot.visible()) return {};
             return {static_cast<LONG>(std::lround(slot.left * s)), static_cast<LONG>(rowY),
@@ -865,6 +868,7 @@ private:
         rcFs_ = rect(layout.fullscreen);
         rcMin_ = rect(layout.minimize);
         rcPin_ = rect(layout.pin);
+        rcClip_ = rect(layout.clip);
         rcPlaylist_ = rect(layout.playlist);
         rcSpeed_ = rect(layout.speed);
         rcMute_ = rect(layout.volume);
@@ -879,6 +883,7 @@ private:
         if (layout.pin.visible()) drawIconBtn(rcPin_, 9, L"\xE718", fontIconWin_, state_.topmost);
         if (layout.playlist.visible()) drawIconBtn(rcPlaylist_, 8, state_.isStaticImage ? L"\xE8B9" : L"\xE8FD",
                     fontIcon_, state_.playlistOpen, state_.hasFile);
+        if (layout.clip.visible()) drawIconBtn(rcClip_, 11, L"\xE8C6", fontIcon_);
         if (layout.speed.visible()) {
             bool active = state_.isStaticImage ? std::fabs(state_.imageZoomPct - 100.0) > 1.0 :
                 state_.speedPopupOpen || state_.tempSpeedBoost || state_.tempRewindBoost || std::fabs(state_.speed - 1.0) > 0.01;
@@ -973,6 +978,7 @@ private:
         if (!state_.isStaticImage && PtInRect(&rcPlay_, pt)) return 1;
         if (!state_.isStaticImage && PtInRect(&rcPrev_, pt)) return 0;
         if (!state_.isStaticImage && PtInRect(&rcNext_, pt)) return 2;
+        if (PtInRect(&rcClip_, pt)) return 11;
         if (PtInRect(&rcSpeed_, pt)) return 7;
         if (PtInRect(&rcPlaylist_, pt)) return 8;
         if (!state_.isStaticImage && PtInRect(&rcMute_, pt)) return 3;
@@ -1071,6 +1077,8 @@ private:
                 self->fire(HudAction::PrevFile);
             } else if (hit == 2) {
                 self->fire(HudAction::NextFile);
+            } else if (hit == 11) {
+                self->fire(HudAction::OpenClipEditor);
             } else if (hit == 7) {
                 self->fire(self->state_.isStaticImage ? HudAction::ResetImageZoom : HudAction::ToggleSpeedPopup);
             } else if (hit == 8 && self->state_.hasFile) {

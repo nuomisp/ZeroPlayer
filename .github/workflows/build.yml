@@ -27,11 +27,19 @@ jobs:
         shell: cmd
         run: build.bat
 
+      - name: Verify optional editor linkage
+        shell: pwsh
+        run: |
+          $imports = dumpbin /imports dist\ZeroPlayer.exe
+          if ($LASTEXITCODE -ne 0 -or $imports -match 'ZeroClip\.dll') { throw 'Editor must be loaded only on demand' }
+          $exports = dumpbin /exports dist\ZeroClip.dll
+          if ($LASTEXITCODE -ne 0 -or -not ($exports -match '\bShowClipEditorV1\b')) { throw 'Editor entry point missing' }
+
       - name: Stage Release Package
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path release_pkg -Force | Out-Null
-          Copy-Item dist\ZeroPlayer.exe release_pkg\
+          Copy-Item dist\ZeroPlayer.exe, dist\ZeroClip.dll release_pkg\
           Copy-Item setup.ps1, 'Try ZeroPlayer.bat', README.md, LICENSE release_pkg\
           Copy-Item sdk release_pkg\sdk -Recurse
           $version = Select-String -Path CMakeLists.txt -Pattern 'project\(ZeroPlayer VERSION (\d+\.\d+\.\d+) ' |

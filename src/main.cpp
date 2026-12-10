@@ -35,6 +35,7 @@
 #include "windows_playback.h"
 #include "seek_preview.h"
 #include "hud_overlay.h"
+#include "clip/clip_api.h"
 #include "lazy_panels.h"
 
 #pragma comment(lib, "user32.lib")
@@ -164,7 +165,7 @@ enum MenuCmd : UINT {
     CMD_QUIT_COMPLETELY,
     CMD_TOGGLE_EXTENSION_API,
     CMD_ROTATE, CMD_REVEAL_FILE, CMD_LOOP_STOP, CMD_LOOP_ONE, CMD_LOOP_NEXT,
-    CMD_NIGHT, CMD_THUMB_PREVIEW, CMD_STARTUP, CMD_VSR, CMD_SYNC, CMD_COMPARE, CMD_PASS, CMD_NEXT_CHAPTER, CMD_BACKDROP, CMD_FRAME_KEYS
+    CMD_NIGHT, CMD_THUMB_PREVIEW, CMD_STARTUP, CMD_VSR, CMD_SYNC, CMD_COMPARE, CMD_PASS, CMD_NEXT_CHAPTER, CMD_BACKDROP, CMD_FRAME_KEYS, CMD_CLIP_EDITOR
 };
 
 static std::string WideToUtf8(const std::wstring& w) {
@@ -627,6 +628,8 @@ public:
     }
 
 private:
+    bool editorOpen_ = false;
+
     bool extensionMediaReady() const {
         return mpvCtx_ && !quitting_ && !inStandby_ && hudState_.hasFile &&
                requestedEntry_ >= 0 && requestedEntry_ == eventEntry_ && entryLoaded_;
@@ -682,6 +685,45 @@ private:
         if (mpv_.get_property(mpvCtx_, "seekable", MPV_FORMAT_FLAG, &seekable) < 0 || !seekable)
             return false;
         return mpv_.set_property(mpvCtx_, "time-pos", MPV_FORMAT_DOUBLE, &seconds) >= 0;
+    }
+
+    bool canClipCurrentFile() const {
+        return source_ == Source::File && movingVideo_ && extensionMediaReady() &&
+               std::isfinite(hudState_.durationSec) && hudState_.durationSec > 0;
+    }
+
+    void openClipEditor() {
+        if (editorOpen_ || !canClipCurrentFile()) return;
+        wchar_t exe[32768];
+        DWORD length = GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
+        if (!length || length >= std::size(exe)) return;
+        auto path = fs::path(exe).parent_path() / L"ZeroClip.dll";
+        HMODULE module = LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        auto show = module ? reinterpret_cast<ShowClipEditorFn>(GetProcAddress(module, "ShowClipEditorV1")) : nullptr;
+        if (!show) {
+            if (module) FreeLibrary(module);
+            notice(L"无法加载剪辑组件。请将同版本的 ZeroClip.dll 放在播放器旁。");
+            return;
+        }
+        struct Session { ZeroPlayerApp* app; std::wstring id; };
+        Session session{this, std::to_wstring(loadRequest_)};
+        const auto file = currentFilePath_;
+        ClipSourceV1 source{file.c_str(), hudState_.positionSec, hudState_.durationSec, &session,
+            [](void* ctx, double seconds) {
+                auto& s = *static_cast<Session*>(ctx);
+                return s.app->seekSeconds(s.id, seconds);
+            }};
+        const bool resume = !hudState_.paused && !eofReached_;
+        editorOpen_ = true;
+        hideAllPopups(true);
+        hud_.hideImmediate();
+        preview_.idle();
+        showCursorIfNeeded();
+        setPaused(session.id, true);
+        show(module, hwndMain_, &source);
+        FreeLibrary(module);
+        editorOpen_ = false;
+        if (resume) setPaused(session.id, false);
     }
 
     void toggleExtensionApi() {
@@ -929,12 +971,14 @@ private:
     void clearIntegration() {
         setAwake(false);
         movingVideo_=false;
+        hudState_.canClip=false;
         copyRequest_=0;
         systemMedia_.clear();
         preview_.reset();
     }
 
     void syncPlaybackServices() {
+        hudState_.canClip = canClipCurrentFile();
         bool active=extensionMediaReady() && !hudState_.isStaticImage;
         setAwake(active && movingVideo_ && firstFramePresented_ && !hudState_.paused && !eofReached_);
         // Address early cleanup by path so a delayed command cannot erase the next file.
@@ -2368,7 +2412,7 @@ private:
     }
 
     void onHudTick() {
-        if (pass_) return;
+        if (pass_ || editorOpen_) return;
         if (!windowRevealed_ || inStandby_ || quitting_) return;
 
         syncPopupFlags();
@@ -2472,6 +2516,7 @@ private:
             } else {
                 const wchar_t* playLabel = eofReached_ ? L"重新播放\tSpace" : (hudState_.paused ? L"继续播放\tSpace" : L"暂停\tSpace");
                 AppendMenuW(menu, MF_STRING, CMD_TOGGLE_PLAY, playLabel);
+                if (canClipCurrentFile()) AppendMenuW(menu, MF_STRING, CMD_CLIP_EDITOR, L"剪辑片段…");
                 AppendMenuW(menu, MF_STRING | (playlistDrawer_.isOpen() ? MF_CHECKED : 0), CMD_TOGGLE_PLAYLIST, L"缩略图选集\tP");
                 if (playlist_.size() > 1) {
                     AppendMenuW(menu, MF_STRING, CMD_PREV_FILE, L"上一集\tPageUp / 侧键后退");
@@ -2554,6 +2599,7 @@ private:
 
     void execMenuCmd(UINT cmd) {
         switch (cmd) {
+        case CMD_CLIP_EDITOR: openClipEditor(); break;
         case CMD_FRAME_KEYS: frameKeys_=!frameKeys_; break;
         case CMD_VSR: toggleVsr(); break;
         case CMD_SYNC: toggleSync(); break;
@@ -2649,6 +2695,7 @@ private:
         auto* self = static_cast<ZeroPlayerApp*>(user);
         if (!self) return;
         switch (act) {
+        case HudAction::OpenClipEditor: self->openClipEditor(); break;
         case HudAction::TogglePlay: self->togglePlayPause(); break;
         case HudAction::PrevFile: self->switchPlaylistOffset(-1); break;
         case HudAction::NextFile: self->switchPlaylistOffset(1); break;
