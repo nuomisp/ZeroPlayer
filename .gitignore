@@ -1,0 +1,31 @@
+# Build outputs & runtime caches
+build/
+out/
+dist/*.exe
+dist/*.dll
+dist/*.pdb
+dist/*.obj
+dist/*.res
+dist/*.ilk
+dist/*.exp
+dist/*.lib
+dist/shader_cache/
+shader_cache/
+
+# Visual Studio / CMake / IDE
+.vs/
+.vscode/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+*.vcxproj.user
+*.suo
+*.user
+*.sln.docstates
+
+# Packaging & temporary files
+release/
+*.zip
+*.7z
+*.old.exe

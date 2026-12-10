@@ -1,0 +1,47 @@
+name: Build Windows x64
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC x64 Developer Command Prompt
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Build ZeroPlayer.exe
+        shell: cmd
+        run: build.bat
+
+      - name: Stage Release Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path release_pkg -Force | Out-Null
+          Copy-Item dist\ZeroPlayer.exe release_pkg\
+          Copy-Item setup.ps1, README.md, LICENSE release_pkg\
+          Copy-Item sdk release_pkg\sdk -Recurse
+          Compress-Archive -Path release_pkg\* -DestinationPath ZeroPlayer-win64.zip -Force
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZeroPlayer-win64
+          path: ZeroPlayer-win64.zip
+
+      - name: Publish GitHub Release on Tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ZeroPlayer-win64.zip
+          generate_release_notes: true
