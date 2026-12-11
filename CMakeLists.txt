@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(ZeroPlayer VERSION 0.5.1 LANGUAGES CXX)
+project(ZeroPlayer VERSION 0.6.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -29,3 +29,10 @@ endif()
 target_link_libraries(ZeroPlayer PRIVATE
     user32 gdi32 windowsapp oleaut32 uuid shell32 shlwapi comdlg32 dwmapi ole32 d2d1 dwrite advapi32
 )
+
+add_library(ZeroClip MODULE src/clip/clip.cpp)
+target_include_directories(ZeroClip PRIVATE src/clip)
+if(MSVC)
+    target_compile_options(ZeroClip PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:/utf-8;/W4;/permissive->")
+endif()
+add_dependencies(ZeroPlayer ZeroClip)

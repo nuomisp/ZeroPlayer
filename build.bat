@@ -25,7 +25,11 @@ cl.exe /nologo /utf-8 /std:c++20 /O2 /EHsc /GL /DNDEBUG ^
     /link /SUBSYSTEM:WINDOWS /LTCG /OPT:REF /OPT:ICF ^
     /MANIFEST:EMBED /MANIFESTINPUT:src\app.manifest
 if errorlevel 1 goto failed
-del /q dist\main.obj dist\app.res >nul 2>&1
+cl.exe /nologo /utf-8 /std:c++20 /O2 /EHsc /DNDEBUG /LD ^
+    src\clip\clip.cpp /Fe:dist\ZeroClip.dll /Fo:dist\clip.obj ^
+    /link /IMPLIB:dist\ZeroClip.lib /OPT:REF /OPT:ICF
+if errorlevel 1 goto failed
+del /q dist\main.obj dist\app.res dist\clip.obj dist\ZeroClip.lib dist\ZeroClip.exp >nul 2>&1
 echo [OK] Built dist\ZeroPlayer.exe
 popd
 exit /b 0
