@@ -1,6 +1,6 @@
 #pragma once
 #include <windows.h>
-#include <commdlg.h>
+#include "../file_dialog.h"
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -31,18 +31,19 @@ inline fs::path target(const fs::path& source, const Defaults& d) {
     return directory / (stem + L".mp4");
 }
 inline bool choose(HWND owner, fs::path& output, Defaults& defaults) {
-    wchar_t selected[32768]{};
-    wcscpy_s(selected,output.filename().c_str());
-    auto dir = output.parent_path().wstring();
-    OPENFILENAMEW picker{sizeof(picker)};
-    picker.hwndOwner = owner;
-    picker.lpstrFilter = L"MP4 视频 (*.mp4)\0*.mp4\0";
-    picker.lpstrDefExt = L"mp4";
-    picker.lpstrFile = selected;
-    picker.nMaxFile = static_cast<DWORD>(std::size(selected));
-    picker.lpstrInitialDir = dir.c_str();
-    picker.Flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_NOTESTFILECREATE;
-    if (!GetSaveFileNameW(&picker)) return false;
+    auto dir = output.parent_path();
+    auto picker = file_dialog::create<IFileSaveDialog>(__uuidof(FileSaveDialog),
+        FOS_PATHMUSTEXIST | FOS_NOTESTFILECREATE, FOS_OVERWRITEPROMPT);
+    constexpr COMDLG_FILTERSPEC mp4{L"MP4 视频 (*.mp4)", L"*.mp4"};
+    if (!picker || FAILED(picker->SetFileTypes(1, &mp4)) ||
+        FAILED(picker->SetDefaultExtension(L"mp4")) ||
+        FAILED(picker->SetFileName(output.filename().c_str()))) return false;
+    picker->SetTitle(L"将片段另存为新文件");
+    winrt::com_ptr<IShellItem> folder;
+    if (SUCCEEDED(SHCreateItemFromParsingName(dir.c_str(), nullptr, IID_PPV_ARGS(folder.put()))))
+        picker->SetFolder(folder.get());
+    auto selected = file_dialog::choose(picker.get(), owner);
+    if (selected.empty()) return false;
     fs::path picked(selected);
     if (_wcsicmp(picked.parent_path().c_str(),dir.c_str())) defaults.directory = picked.parent_path().wstring();
     if (_wcsicmp(picked.filename().c_str(),output.filename().c_str())) defaults.stem = picked.stem().wstring();

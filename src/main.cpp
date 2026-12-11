@@ -12,7 +12,6 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shlwapi.h>
-#include <commdlg.h>
 
 #include <string>
 #include <vector>
@@ -38,6 +37,7 @@
 #include "clip/clip_api.h"
 #include "clip/selection.h"
 #include "clip/destination.h"
+#include "file_dialog.h"
 #include <map>
 #include "lazy_panels.h"
 
@@ -45,7 +45,6 @@
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "shlwapi.lib")
-#pragma comment(lib, "comdlg32.lib")
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "advapi32.lib")
@@ -63,6 +62,7 @@ static constexpr UINT_PTR TIMER_BG_SCAN         = 4;
 static constexpr UINT_PTR TIMER_RIGHT_HOLD      = 5;
 static constexpr UINT_PTR TIMER_MOUSE_HOLD      = 6;
 static constexpr UINT_PTR TIMER_TRIM            = 7;
+static constexpr UINT_PTR TIMER_PREVIEW_CLEANUP = 17;
 static constexpr UINT_PTR TIMER_POST_RESIZE_REVEAL = 8;
 static constexpr UINT_PTR TIMER_LEFT_HOLD       = 9;
 static constexpr UINT_PTR TIMER_REWIND_TICK     = 10;
@@ -584,6 +584,12 @@ public:
                 L"ZeroPlayer 初始化失败", MB_ICONERROR);
             return false;
         }
+
+        // Resolve launch-relative inputs and load libmpv before dropping the inherited directory.
+        // Windows keeps a handle to the working directory for as long as the process uses it.
+        wchar_t windowsDir[MAX_PATH]{};
+        UINT length = GetSystemWindowsDirectoryW(windowsDir, static_cast<UINT>(std::size(windowsDir)));
+        if (!length || length >= std::size(windowsDir) || !SetCurrentDirectoryW(windowsDir)) return false;
 
         if (!createWindows()) return false;
         if (!initMpvEngine()) return false;
@@ -1699,6 +1705,9 @@ private:
         deletion_.reset(); deleteAfterScan_=0; clip_.clear(); hudState_.chapters.reset();
         if (quitting_) return;
         clearIntegration();
+        if (preview_.reapRetired()) SetTimer(hwndMain_, TIMER_PREVIEW_CLEANUP, 50, nullptr);
+        ++scan_->scanGen_;
+        playlistScanning_ = false;
         queuedTracks_.clear();
         pendingStep_=0;
         SetTimer(hwndMain_, TIMER_TRIM, 30000, nullptr);
@@ -2438,22 +2447,20 @@ private:
     }
 
     void openFilePicker(bool comparison=false) {
-        wchar_t fileBuf[MAX_PATH] = {};
-        OPENFILENAMEW ofn = { sizeof(ofn) };
-        ofn.hwndOwner = hwndMain_;
-        ofn.lpstrFilter =
-            L"所有支持媒体与图片\0"
-            L"*.mp4;*.mkv;*.mov;*.avi;*.webm;*.ts;*.m2ts;*.mxf;*.flv;*.wmv;*.m4v;*.mp3;*.flac;*.wav;*.ape;"
-            L"*.jpg;*.jpeg;*.png;*.webp;*.avif;*.jxl;*.heic;*.gif;*.apng;*.bmp;*.tif;*.tiff;*.exr;*.hdr\0"
-            L"图片文件 (*.jpg;*.png;*.webp;*.avif;*.jxl;*.heic;*.gif;*.bmp;*.exr)\0"
-            L"*.jpg;*.jpeg;*.png;*.webp;*.avif;*.jxl;*.heic;*.heif;*.gif;*.apng;*.bmp;*.tif;*.tiff;*.tga;*.exr;*.hdr\0"
-            L"所有文件 (*.*)\0*.*\0";
-        ofn.lpstrFile = fileBuf;
-        ofn.nMaxFile = MAX_PATH;
-        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
-        if (GetOpenFileNameW(&ofn)) {
-            if (comparison) launchComparison(fileBuf); else openMediaFile(fileBuf);
-        }
+        static constexpr COMDLG_FILTERSPEC filters[] = {
+            {L"所有支持媒体与图片",
+             L"*.mp4;*.mkv;*.mov;*.avi;*.webm;*.ts;*.m2ts;*.mxf;*.flv;*.wmv;*.m4v;*.mp3;*.flac;*.wav;*.ape;"
+             L"*.jpg;*.jpeg;*.png;*.webp;*.avif;*.jxl;*.heic;*.gif;*.apng;*.bmp;*.tif;*.tiff;*.exr;*.hdr"},
+            {L"图片文件 (*.jpg;*.png;*.webp;*.avif;*.jxl;*.heic;*.gif;*.bmp;*.exr)",
+             L"*.jpg;*.jpeg;*.png;*.webp;*.avif;*.jxl;*.heic;*.heif;*.gif;*.apng;*.bmp;*.tif;*.tiff;*.tga;*.exr;*.hdr"},
+            {L"所有文件 (*.*)", L"*.*"},
+        };
+        auto picker = file_dialog::create<IFileOpenDialog>(__uuidof(FileOpenDialog), FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST);
+        if (!picker || FAILED(picker->SetFileTypes(static_cast<UINT>(std::size(filters)), filters))) return;
+        auto path = file_dialog::choose(picker.get(), hwndMain_);
+        if (path.empty()) return;
+        picker = nullptr;
+        if (comparison) launchComparison(path.c_str()); else openMediaFile(path);
     }
 
     void registerAsDefaultPlayer() {
@@ -3273,6 +3280,8 @@ private:
                     self->playlistDrawer_.releaseIdleSurfaces();
                     SetProcessWorkingSetSize(GetCurrentProcess(), SIZE_T(-1), SIZE_T(-1));
                 }
+            } else if (wParam == TIMER_PREVIEW_CLEANUP) {
+                if (!self->preview_.reapRetired()) KillTimer(hwnd, TIMER_PREVIEW_CLEANUP);
             } else if (wParam == TIMER_HUD_TICK) {
                 self->onHudTick();
             } else if (wParam == TIMER_POST_RESIZE_REVEAL) {
@@ -3387,6 +3396,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         }
     }
     if (argv) LocalFree(argv);
+    if (!targetFile.empty()) {
+        std::error_code ec;
+        auto absolute = fs::absolute(targetFile, ec);
+        if (!ec) targetFile = absolute.wstring();
+    }
 
     HWND existing = FindWindowW(L"ZeroPlayerMainWnd", nullptr);
     if (!quitDaemon && !targetFile.empty() && existing && GetAsyncKeyState(VK_SHIFT)<0) newWindow=true;
@@ -3408,12 +3422,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             SendMessageTimeoutW(existing, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds),
                                 SMTO_ABORTIFHUNG | SMTO_NORMAL, 1500, &result);
         } else if (!targetFile.empty()) {
-            std::error_code ec;
-            std::wstring absPath = fs::absolute(targetFile, ec).wstring();
-            if (absPath.empty()) absPath = targetFile;
             cds.dwData = IPC_MAGIC_OPEN;
-            cds.cbData = static_cast<DWORD>((absPath.size() + 1) * sizeof(wchar_t));
-            cds.lpData = const_cast<wchar_t*>(absPath.c_str());
+            cds.cbData = static_cast<DWORD>((targetFile.size() + 1) * sizeof(wchar_t));
+            cds.lpData = targetFile.data();
             if (!SendMessageTimeoutW(existing, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds),
                                      SMTO_ABORTIFHUNG | SMTO_NORMAL, 1500, &result)) {
                 MessageBoxW(nullptr,L"播放器暂未响应打开请求。请稍后重试。",L"ZeroPlayer",MB_ICONINFORMATION);
