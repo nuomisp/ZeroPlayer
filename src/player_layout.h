@@ -11,13 +11,13 @@ struct Slot {
 };
 
 struct Toolbar {
-    Slot prev, play, next, close, fullscreen, minimize, pin, playlist, speed, volume, clip;
+    Slot prev, play, next, close, fullscreen, minimize, pin, playlist, speed, volume, clip, save;
     float infoEnd = 0;
     bool volumeNumber = false;
 };
 
 inline Toolbar arrangeToolbar(float width, bool photo, bool siblings,
-                              float speedWidth, bool wantVolumeNumber, bool canClip = false) {
+                              float speedWidth, bool wantVolumeNumber, bool canClip = false, bool editing = false) {
     Toolbar bar;
     float center = width * 0.5f;
     float limit = 10;
@@ -43,6 +43,7 @@ inline Toolbar arrangeToolbar(float width, bool photo, bool siblings,
     };
     bool close = reserve(36);
     bool clip = !photo && canClip && reserve(32);
+    bool save = editing && reserve(64);
     bool list = reserve(32);
     bool speed = reserve(speedWidth);
     bool volume = !photo && reserve(32);
@@ -59,6 +60,7 @@ inline Toolbar arrangeToolbar(float width, bool photo, bool siblings,
     place(bar.fullscreen, fullscreen, 31);
     place(bar.minimize, minimize, 31);
     place(bar.pin, pin, 31);
+    place(bar.save, save, 64);
     place(bar.clip, clip, 32);
     place(bar.playlist, list, 32);
     place(bar.speed, speed, speedWidth);

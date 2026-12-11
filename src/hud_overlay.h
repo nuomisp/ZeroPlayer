@@ -49,7 +49,7 @@ inline D2D1_COLOR_F GetFluentDarkAccentColor() {
 enum class HudAction {
     None = 0,
     TogglePlay,
-    OpenClipEditor,
+    OpenClipEditor, SaveClip, ClipOptions, ClipLeft, ClipRight,
     PrevFile,
     NextFile,
     SeekRatio,
@@ -75,6 +75,9 @@ struct PlayerHudState {
     bool paused = false;
     bool hasFile = false;
     bool canClip = false;
+    bool clipActive = false;
+    double clipStart = 0, clipEnd = 0, clipMark = -1;
+    uint64_t clipMediaId = 0;
     bool isStaticImage = false;
     bool isHdr = false;
     bool muted = false;
@@ -668,7 +671,9 @@ private:
     RECT rcNext_{};
     RECT rcSpeed_{};
     RECT rcPlaylist_{};
-    RECT rcClip_{};
+    RECT rcClip_{}, rcSave_{}, rcClipOptions_{};
+    int draggedEdge_ = 0;
+    uint64_t draggedMedia_ = 0;
     RECT rcMute_{};
     RECT rcPin_{};
     RECT rcMin_{};
@@ -815,7 +820,7 @@ private:
             if (draggingSeek) ratio = hoverSeekRatio;
 
             float fillX = seekL + static_cast<float>(ratio) * (seekR - seekL);
-            if (fillX > seekL + 1.0f) {
+            if (!state_.clipActive && fillX > seekL + 1.0f) {
                 D2D1_ROUNDED_RECT trackFill = D2D1::RoundedRect(
                     D2D1::RectF(seekL, seekY - trackH * 0.5f, fillX, seekY + trackH * 0.5f),
                     trackH * 0.5f, trackH * 0.5f);
@@ -833,6 +838,20 @@ private:
                     dcTarget_->DrawLine(D2D1::Point2F(x,seekY-3*s),D2D1::Point2F(x,seekY+3*s),br,s);
                     previous=x;
                 }
+            }
+            if (state_.clipActive && state_.durationSec > 0) {
+                auto pixel = [&](double t) { return seekL + static_cast<float>(t / state_.durationSec) * (seekR - seekL); };
+                auto a = pixel(state_.clipStart), b = pixel(state_.clipEnd);
+                br->SetColor(accent_);
+                dcTarget_->FillRectangle(D2D1::RectF(a,seekY-2*s,b,seekY+2*s),br);
+                for (auto x : {a,b}) dcTarget_->FillRectangle(D2D1::RectF(x-2*s,seekY-7*s,x+2*s,seekY+7*s),br);
+                if (state_.clipMark >= 0) {
+                    float x = pixel(state_.clipMark);
+                    br->SetColor(D2D1::ColorF(1.f,.75f,.24f));
+                    dcTarget_->FillRectangle(D2D1::RectF(x-2*s,seekY-8*s,x+2*s,seekY+8*s),br);
+                }
+                br->SetColor(D2D1::ColorF(1.f,1.f,1.f));
+                dcTarget_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(fillX,seekY),3*s,3*s),br);
             }
             // Authentic WinUI 3 Slider double-ring thumb on hover/drag
             if (activeSeek) {
@@ -857,7 +876,7 @@ private:
         const float speedWidth = state_.isStaticImage ? 48.0f : (wcslen(speedText) > 3 ? 52.0f : 36.0f);
         bool showVolume = !state_.muted && (hoverButton == 3 || GetTickCount64() < volumeRevealUntilTick_);
         auto layout = player_layout::arrangeToolbar(w / s, state_.isStaticImage,
-            state_.playlistCount > 1, speedWidth, showVolume, state_.canClip);
+            state_.playlistCount > 1, speedWidth, showVolume, state_.canClip, state_.clipActive);
         auto rect = [&](player_layout::Slot slot) -> RECT {
             if (!slot.visible()) return {};
             return {static_cast<LONG>(std::lround(slot.left * s)), static_cast<LONG>(rowY),
@@ -868,6 +887,17 @@ private:
         rcFs_ = rect(layout.fullscreen);
         rcMin_ = rect(layout.minimize);
         rcPin_ = rect(layout.pin);
+        rcSave_ = rect(layout.save);
+        rcClipOptions_ = rcSave_;
+        if (layout.save.visible()) {
+            rcSave_.right -= static_cast<LONG>(21*s);
+            rcClipOptions_.left = rcSave_.right;
+            drawFluentBtnBg(rcSave_, 12, false);
+            br->SetColor(D2D1::ColorF(1.f,1.f,1.f,state_.paused ? .95f : .38f));
+            if (fontBtn_) dcTarget_->DrawTextW(L"导出",2,fontBtn_,
+                D2D1::RectF((float)rcSave_.left,rowY,(float)rcSave_.right,rowY+ctlH),br);
+            drawIconBtn(rcClipOptions_,13,L"\xE70D",fontIconWin_);
+        }
         rcClip_ = rect(layout.clip);
         rcPlaylist_ = rect(layout.playlist);
         rcSpeed_ = rect(layout.speed);
@@ -883,7 +913,7 @@ private:
         if (layout.pin.visible()) drawIconBtn(rcPin_, 9, L"\xE718", fontIconWin_, state_.topmost);
         if (layout.playlist.visible()) drawIconBtn(rcPlaylist_, 8, state_.isStaticImage ? L"\xE8B9" : L"\xE8FD",
                     fontIcon_, state_.playlistOpen, state_.hasFile);
-        if (layout.clip.visible()) drawIconBtn(rcClip_, 11, L"\xE8C6", fontIcon_);
+        if (layout.clip.visible()) drawIconBtn(rcClip_, 11, L"\xE8C6", fontIcon_, state_.clipActive);
         if (layout.speed.visible()) {
             bool active = state_.isStaticImage ? std::fabs(state_.imageZoomPct - 100.0) > 1.0 :
                 state_.speedPopupOpen || state_.tempSpeedBoost || state_.tempRewindBoost || std::fabs(state_.speed - 1.0) > 0.01;
@@ -978,6 +1008,8 @@ private:
         if (!state_.isStaticImage && PtInRect(&rcPlay_, pt)) return 1;
         if (!state_.isStaticImage && PtInRect(&rcPrev_, pt)) return 0;
         if (!state_.isStaticImage && PtInRect(&rcNext_, pt)) return 2;
+        if (PtInRect(&rcSave_, pt)) return 12;
+        if (PtInRect(&rcClipOptions_, pt)) return 13;
         if (PtInRect(&rcClip_, pt)) return 11;
         if (PtInRect(&rcSpeed_, pt)) return 7;
         if (PtInRect(&rcPlaylist_, pt)) return 8;
@@ -1029,6 +1061,15 @@ private:
             TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd, 0 };
             TrackMouseEvent(&tme);
 
+            if (self->draggedEdge_) {
+                if (!self->state_.clipActive || !self->state_.paused || self->state_.clipMediaId != self->draggedMedia_) {
+                    ReleaseCapture();
+                    self->draggedEdge_ = 0;
+                } else {
+                    self->fire(self->draggedEdge_ == 1 ? HudAction::ClipLeft : HudAction::ClipRight, self->calcSeekRatio(pt.x));
+                }
+                return 0;
+            }
             if (self->draggingSeek) {
                 bool shiftHeld = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
                 self->hoverSeekRatio = self->calcSeekRatio(pt.x, shiftHeld);
@@ -1066,6 +1107,18 @@ private:
             POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
             int hit = self->hitTest(pt);
             if (hit == 6 && self->state_.hasFile) {
+                if (self->state_.clipActive && self->state_.paused && self->state_.durationSec > 0) {
+                    float ratio = self->calcSeekRatio(pt.x);
+                    double time = ratio * self->state_.durationSec;
+                    double left = std::abs(time - self->state_.clipStart), right = std::abs(time - self->state_.clipEnd);
+                    double pixels = std::min(left,right) / self->state_.durationSec * (self->rcSeek_.right-self->rcSeek_.left);
+                    if (pixels <= 5.0 * GetDpiForWindow(hwnd)/96.0) {
+                        self->draggedEdge_ = left <= right ? 1 : 2;
+                        self->draggedMedia_ = self->state_.clipMediaId;
+                        SetCapture(hwnd);
+                        return 0;
+                    }
+                }
                 self->draggingSeek = true;
                 self->fineScrubLatch_ = false;
                 SetCapture(hwnd);
@@ -1077,6 +1130,10 @@ private:
                 self->fire(HudAction::PrevFile);
             } else if (hit == 2) {
                 self->fire(HudAction::NextFile);
+            } else if (hit == 12) {
+                self->fire(HudAction::SaveClip);
+            } else if (hit == 13) {
+                self->fire(HudAction::ClipOptions);
             } else if (hit == 11) {
                 self->fire(HudAction::OpenClipEditor);
             } else if (hit == 7) {
@@ -1106,7 +1163,13 @@ private:
             }
             break;
         }
+        case WM_MBUTTONDOWN: case WM_XBUTTONDOWN:
+            return SendMessageW(self->ownerHwnd,msg,wParam,lParam);
+        case WM_CAPTURECHANGED:
+            self->draggedEdge_ = 0;
+            break;
         case WM_LBUTTONUP:
+            if (self->draggedEdge_) { self->draggedEdge_ = 0; ReleaseCapture(); return 0; }
             if (self->draggingSeek) {
                 self->draggingSeek = false;
                 self->fineScrubLatch_ = false;

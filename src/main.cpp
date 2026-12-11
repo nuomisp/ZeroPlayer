@@ -36,6 +36,9 @@
 #include "seek_preview.h"
 #include "hud_overlay.h"
 #include "clip/clip_api.h"
+#include "clip/selection.h"
+#include "clip/destination.h"
+#include <map>
 #include "lazy_panels.h"
 
 #pragma comment(lib, "user32.lib")
@@ -134,6 +137,7 @@ static const std::vector<const wchar_t*>& GetAllRegisteredExtensions() {
 }
 
 static constexpr UINT SUB_FIRST=10000, SUB_SECOND=11000, PASS_KEY=0x5A50;
+static constexpr UINT WM_CLIP_DONE = WM_APP + 43;
 static constexpr UINT WM_SNAP_LEFT=WM_APP+42;
 static constexpr uint64_t STOP_TAG=uint64_t{1}<<59;
 static constexpr uint64_t VSR_REPLY=uint64_t{1}<<58;
@@ -165,7 +169,7 @@ enum MenuCmd : UINT {
     CMD_QUIT_COMPLETELY,
     CMD_TOGGLE_EXTENSION_API,
     CMD_ROTATE, CMD_REVEAL_FILE, CMD_LOOP_STOP, CMD_LOOP_ONE, CMD_LOOP_NEXT,
-    CMD_NIGHT, CMD_THUMB_PREVIEW, CMD_STARTUP, CMD_VSR, CMD_SYNC, CMD_COMPARE, CMD_PASS, CMD_NEXT_CHAPTER, CMD_BACKDROP, CMD_FRAME_KEYS, CMD_CLIP_EDITOR
+    CMD_NIGHT, CMD_THUMB_PREVIEW, CMD_STARTUP, CMD_VSR, CMD_SYNC, CMD_COMPARE, CMD_PASS, CMD_NEXT_CHAPTER, CMD_BACKDROP, CMD_FRAME_KEYS, CMD_CLIP_EDITOR, CMD_CLIP_SAVE, CMD_CLIP_AS, CMD_CLIP_RESET
 };
 
 static std::string WideToUtf8(const std::wstring& w) {
@@ -628,7 +632,12 @@ public:
     }
 
 private:
-    bool editorOpen_ = false;
+    bool editorOpen_ = false, clipHintShown_ = false;
+    HMODULE clipModule_ = nullptr;
+    ExportClipFn exportClip_ = nullptr;
+    std::map<std::wstring, ClipSelection> selections_;
+    std::thread clipWorker_;
+    std::wstring clipResult_;
 
     bool extensionMediaReady() const {
         return mpvCtx_ && !quitting_ && !inStandby_ && hudState_.hasFile &&
@@ -692,38 +701,127 @@ private:
                std::isfinite(hudState_.durationSec) && hudState_.durationSec > 0;
     }
 
+    void clipMessage(const std::wstring& text) {
+        if (!mpvCtx_ || inStandby_ || quitting_) return;
+        auto utf8 = WideToUtf8(text);
+        const char* args[]{"show-text", utf8.c_str(), "3200", nullptr};
+        mpv_.command_async(mpvCtx_, 0, args);
+    }
+
+    ClipSelection& currentSelection() {
+        const auto duration = hudState_.durationSec;
+        auto it = selections_.try_emplace(currentFilePath_, ClipSelection{
+            std::clamp(hudState_.positionSec, 0.0, duration), duration}).first;
+        auto& range = it->second;
+        range.end = std::min(range.end, duration);
+        range.start = std::min(range.start, range.end);
+        return range;
+    }
+
+    void syncClipHud() {
+        hudState_.clipActive = editorOpen_ && canClipCurrentFile();
+        if (!hudState_.clipActive) return;
+        auto& selection = currentSelection();
+        hudState_.clipStart = selection.start;
+        hudState_.clipEnd = selection.end;
+        hudState_.clipMark = selection.marker.value_or(-1);
+        hudState_.clipMediaId = loadRequest_;
+        if (hudState_.paused && !clipHintShown_) {
+            clipHintShown_ = true;
+            clipMessage(L"Q 剪掉前面  ·  W 剪掉后面  ·  E 标记两端");
+        }
+    }
+
+    void releaseClipModule() {
+        if (clipModule_ && !editorOpen_ && !clipWorker_.joinable()) {
+            FreeLibrary(clipModule_);
+            clipModule_ = nullptr;
+            exportClip_ = nullptr;
+        }
+    }
+
+    void leaveClipSession() {
+        editorOpen_ = clipHintShown_ = hudState_.clipActive = false;
+        selections_.clear();
+        releaseClipModule();
+    }
+
     void openClipEditor() {
-        if (editorOpen_ || !canClipCurrentFile()) return;
-        wchar_t exe[32768];
-        DWORD length = GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
-        if (!length || length >= std::size(exe)) return;
-        auto path = fs::path(exe).parent_path() / L"ZeroClip.dll";
-        HMODULE module = LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        auto show = module ? reinterpret_cast<ShowClipEditorFn>(GetProcAddress(module, "ShowClipEditorV1")) : nullptr;
-        if (!show) {
-            if (module) FreeLibrary(module);
-            notice(L"无法加载剪辑组件。请将同版本的 ZeroClip.dll 放在播放器旁。");
+        if (!canClipCurrentFile()) return;
+        if (!clipModule_) {
+            wchar_t exe[32768];
+            auto length = GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
+            if (!length || length >= std::size(exe)) return;
+            auto path = fs::path(exe).parent_path() / L"ZeroClip.dll";
+            clipModule_ = LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+            exportClip_ = clipModule_ ? reinterpret_cast<ExportClipFn>(GetProcAddress(clipModule_, "ExportClipV2")) : nullptr;
+            if (!exportClip_) {
+                releaseClipModule();
+                clipMessage(L"请将同版本的 ZeroClip.dll 放在播放器旁。");
+                return;
+            }
+        }
+        editorOpen_ = !editorOpen_;
+        releaseClipModule();
+        syncClipHud();
+        wakeHud();
+    }
+
+    bool clipInputEnabled() const {
+        return editorOpen_ && canClipCurrentFile() && hudState_.paused;
+    }
+
+    void changeClipPoint(int key, double seconds) {
+        if (!clipInputEnabled() || !std::isfinite(seconds)) return;
+        auto& selection = currentSelection();
+        double t = std::clamp(seconds, 0.0, hudState_.durationSec);
+        if (key == 'E') selection.mark(t);
+        else selection.setEdge(key == 'Q', t);
+        syncClipHud();
+        wakeHud();
+    }
+
+    void exportSelection(bool saveAs) {
+        if (!clipInputEnabled() || clipWorker_.joinable()) return;
+        auto selection = currentSelection();
+        if (selection.marker || selection.end <= selection.start) {
+            clipMessage(selection.marker ? L"再按 E 标记另一端" : L"请选择一段有时长的画面");
             return;
         }
-        struct Session { ZeroPlayerApp* app; std::wstring id; };
-        Session session{this, std::to_wstring(loadRequest_)};
-        const auto file = currentFilePath_;
-        ClipSourceV1 source{file.c_str(), hudState_.positionSec, hudState_.durationSec, &session,
-            [](void* ctx, double seconds) {
-                auto& s = *static_cast<Session*>(ctx);
-                return s.app->seekSeconds(s.id, seconds);
-            }};
-        const bool resume = !hudState_.paused && !eofReached_;
-        editorOpen_ = true;
-        hideAllPopups(true);
-        hud_.hideImmediate();
-        preview_.idle();
-        showCursorIfNeeded();
-        setPaused(session.id, true);
-        show(module, hwndMain_, &source);
-        FreeLibrary(module);
-        editorOpen_ = false;
-        if (resume) setPaused(session.id, false);
+        auto input = currentFilePath_;
+        auto defaults = clip_output::read();
+        auto output = clip_output::target(input, defaults);
+        auto request = loadRequest_;
+        if (saveAs && !clip_output::choose(hwndMain_, output, defaults)) return;
+        if (!clipInputEnabled() || request != loadRequest_ || clipWorker_.joinable()) return;
+        if (_wcsicmp(output.extension().c_str(), L".mp4")) {
+            clipMessage(L"请选择 MP4 文件名"); return;
+        }
+        if (saveAs && GetFileAttributesW(output.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            clipMessage(L"该文件已存在，请使用新名称"); return;
+        }
+        try {
+            clipWorker_ = std::thread([this, fn = exportClip_, input, output, selection, defaults, saveAs] {
+                wchar_t message[2048]{};
+                bool ok = fn(input.c_str(),output.c_str(),selection.start,selection.end,!saveAs,message,std::size(message));
+                clipResult_ = message;
+                if (ok && saveAs && !clip_output::save(defaults)) clipResult_ += L"（默认位置保存失败）";
+                PostMessageW(hwndMain_, WM_CLIP_DONE, 0, 0);
+            });
+            clipMessage(L"正在导出片段…");
+        } catch (...) { clipMessage(L"无法启动导出"); }
+    }
+
+    void clipOptions() {
+        if (!editorOpen_ || !canClipCurrentFile()) return;
+        auto request = loadRequest_;
+        HMENU menu = CreatePopupMenu();
+        AppendMenuW(menu, MF_STRING | (clipInputEnabled() && !clipWorker_.joinable() ? 0 : MF_GRAYED), CMD_CLIP_AS, L"另存为…");
+        AppendMenuW(menu, MF_STRING | (clipWorker_.joinable() ? MF_GRAYED : 0), CMD_CLIP_RESET, L"恢复跟随原片");
+        POINT pt{}; GetCursorPos(&pt);
+        auto cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwndMain_, nullptr);
+        DestroyMenu(menu);
+        if (request == loadRequest_ && editorOpen_) execMenuCmd(cmd);
     }
 
     void toggleExtensionApi() {
@@ -971,7 +1069,7 @@ private:
     void clearIntegration() {
         setAwake(false);
         movingVideo_=false;
-        hudState_.canClip=false;
+        hudState_.canClip=hudState_.clipActive=false;
         copyRequest_=0;
         systemMedia_.clear();
         preview_.reset();
@@ -1595,6 +1693,7 @@ private:
     }
 
     void enterWarmStandby() {
+        leaveClipSession();
         if (comparison_) { requestFullQuit(); return; }
         setPassThrough(false);
         deletion_.reset(); deleteAfterScan_=0; clip_.clear(); hudState_.chapters.reset();
@@ -2412,10 +2511,11 @@ private:
     }
 
     void onHudTick() {
-        if (pass_ || editorOpen_) return;
+        if (pass_) return;
         if (!windowRevealed_ || inStandby_ || quitting_) return;
 
         syncPopupFlags();
+        if (editorOpen_ || hudState_.clipActive) syncClipHud();
 
         POINT pt{};
         GetCursorPos(&pt);
@@ -2462,7 +2562,7 @@ private:
             hideThresholdMs = 520;
         }
 
-        if (!hudState_.hasFile || eofReached_ || isTempBoostActive() || anyPopupOpen || hud_.draggingSeek || overHud) {
+        if ((hudState_.clipActive && hudState_.paused) || !hudState_.hasFile || eofReached_ || isTempBoostActive() || anyPopupOpen || hud_.draggingSeek || overHud) {
             hud_.targetAlpha = 1.0f;
             showCursorIfNeeded();
         } else if (elapsed > hideThresholdMs) {
@@ -2516,7 +2616,15 @@ private:
             } else {
                 const wchar_t* playLabel = eofReached_ ? L"重新播放\tSpace" : (hudState_.paused ? L"继续播放\tSpace" : L"暂停\tSpace");
                 AppendMenuW(menu, MF_STRING, CMD_TOGGLE_PLAY, playLabel);
-                if (canClipCurrentFile()) AppendMenuW(menu, MF_STRING, CMD_CLIP_EDITOR, L"剪辑片段…");
+                if (canClipCurrentFile()) {
+                    AppendMenuW(menu, MF_STRING | (editorOpen_ ? MF_CHECKED : 0), CMD_CLIP_EDITOR, L"裁剪模式");
+                    if (editorOpen_) {
+                        UINT flags = MF_STRING | (clipInputEnabled() && !clipWorker_.joinable() ? 0 : MF_GRAYED);
+                        AppendMenuW(menu, flags, CMD_CLIP_SAVE, L"导出片段");
+                        AppendMenuW(menu, flags, CMD_CLIP_AS, L"另存为…");
+                        AppendMenuW(menu, MF_STRING | (clipWorker_.joinable() ? MF_GRAYED : 0), CMD_CLIP_RESET, L"恢复跟随原片");
+                    }
+                }
                 AppendMenuW(menu, MF_STRING | (playlistDrawer_.isOpen() ? MF_CHECKED : 0), CMD_TOGGLE_PLAYLIST, L"缩略图选集\tP");
                 if (playlist_.size() > 1) {
                     AppendMenuW(menu, MF_STRING, CMD_PREV_FILE, L"上一集\tPageUp / 侧键后退");
@@ -2599,6 +2707,11 @@ private:
 
     void execMenuCmd(UINT cmd) {
         switch (cmd) {
+        case CMD_CLIP_SAVE: exportSelection(false); break;
+        case CMD_CLIP_AS: exportSelection(true); break;
+        case CMD_CLIP_RESET:
+            if (editorOpen_ && !clipWorker_.joinable()) clipMessage(clip_output::save({}) ? L"导出位置和名称已恢复跟随原片" : L"保存设置失败");
+            break;
         case CMD_CLIP_EDITOR: openClipEditor(); break;
         case CMD_FRAME_KEYS: frameKeys_=!frameKeys_; break;
         case CMD_VSR: toggleVsr(); break;
@@ -2672,6 +2785,8 @@ private:
     }
 
     void finalCleanup() {
+        if (clipWorker_.joinable()) clipWorker_.join();
+        leaveClipSession();
         clearIntegration();
         preview_.shutdown();
         extensions::Endpoint::disable(extensionApi_);
@@ -2695,6 +2810,13 @@ private:
         auto* self = static_cast<ZeroPlayerApp*>(user);
         if (!self) return;
         switch (act) {
+        case HudAction::SaveClip: self->exportSelection(false); break;
+        case HudAction::ClipOptions: self->clipOptions(); break;
+        case HudAction::ClipLeft: case HudAction::ClipRight:
+            if (!self->clipInputEnabled() || self->hudState_.clipMediaId != self->loadRequest_) break;
+            self->seekSeconds(std::to_wstring(self->loadRequest_), val * self->hudState_.durationSec);
+            self->changeClipPoint(act == HudAction::ClipLeft ? 'Q' : 'W', val * self->hudState_.durationSec);
+            break;
         case HudAction::OpenClipEditor: self->openClipEditor(); break;
         case HudAction::TogglePlay: self->togglePlayPause(); break;
         case HudAction::PrevFile: self->switchPlaylistOffset(-1); break;
@@ -2807,6 +2929,7 @@ private:
             return 0;
 
         case WM_MBUTTONDOWN:
+            if (self->clipInputEnabled()) { self->changeClipPoint('E',self->hudState_.positionSec); return 0; }
             if (self->hudState_.isStaticImage || self->imageZoomLog2_!=0) {
                 self->resetImageZoom(true);
                 return 0;
@@ -2956,6 +3079,10 @@ private:
 
         case WM_XBUTTONDOWN: {
             WORD btn = GET_XBUTTON_WPARAM(wParam);
+            if (self->clipInputEnabled() && (btn == XBUTTON1 || btn == XBUTTON2)) {
+                self->changeClipPoint(btn == XBUTTON1 ? 'Q' : 'W', self->hudState_.positionSec);
+                return TRUE;
+            }
             if (btn == XBUTTON1) self->switchPlaylistOffset(-1);
             else if (btn == XBUTTON2) self->switchPlaylistOffset(1);
             return TRUE;
@@ -3021,6 +3148,11 @@ private:
             bool ctrl  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             bool isRepeat = (lParam & (1 << 30)) != 0;
 
+            if (!ctrl && !shift && self->editorOpen_ && self->canClipCurrentFile() &&
+                (wParam == 'Q' || wParam == 'W' || wParam == 'E')) {
+                if (!isRepeat) self->changeClipPoint(static_cast<int>(wParam), self->hudState_.positionSec);
+                return 0;
+            }
             if (ctrl && wParam=='P' && GetKeyState(VK_MENU)<0) {
                 if (!isRepeat) self->setPassThrough(true);
                 return 0;
@@ -3121,6 +3253,11 @@ private:
             return 0;
         }
 
+        case WM_CLIP_DONE:
+            if (self->clipWorker_.joinable()) self->clipWorker_.join();
+            self->clipMessage(self->clipResult_);
+            self->releaseClipModule();
+            return 0;
         case WM_MPV_WAKEUP:
             self->handleMpvEvents();
             return 0;

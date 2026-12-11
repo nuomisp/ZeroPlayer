@@ -30,7 +30,7 @@ target_link_libraries(ZeroPlayer PRIVATE
     user32 gdi32 windowsapp oleaut32 uuid shell32 shlwapi comdlg32 dwmapi ole32 d2d1 dwrite advapi32
 )
 
-add_library(ZeroClip MODULE src/clip/clip.cpp src/clip/clip.rc)
+add_library(ZeroClip MODULE src/clip/clip.cpp)
 target_include_directories(ZeroClip PRIVATE src/clip)
 if(MSVC)
     target_compile_options(ZeroClip PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:/utf-8;/W4;/permissive->")
