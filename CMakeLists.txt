@@ -12,6 +12,7 @@ add_executable(ZeroPlayer WIN32
     src/playback_policy.h
     src/seek_preview.h
     src/extension_api.h
+    src/file_dialog.h
     src/mpv_client.h
     src/player_layout.h
     src/hud_overlay.h
@@ -27,7 +28,7 @@ if(MSVC)
 endif()
 
 target_link_libraries(ZeroPlayer PRIVATE
-    user32 gdi32 windowsapp oleaut32 uuid shell32 shlwapi comdlg32 dwmapi ole32 d2d1 dwrite advapi32
+    user32 gdi32 windowsapp oleaut32 uuid shell32 shlwapi dwmapi ole32 d2d1 dwrite advapi32
 )
 
 add_library(ZeroClip MODULE src/clip/clip.cpp)

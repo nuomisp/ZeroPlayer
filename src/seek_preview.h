@@ -85,6 +85,11 @@ class SeekPreview {
     }
 
 public:
+    bool reapRetired() {
+        pumpRetiring();
+        return !retiring_.empty();
+    }
+
     void reset() {
         if (popup_) ShowWindow(popup_,SW_HIDE);
         if (ctx_ && api_) {

@@ -95,6 +95,37 @@ jobs:
           & $setup -SkipBuild
           if ((Get-FileHash -LiteralPath $dll).Hash -ne $hash) { throw 'An existing DLL was overwritten.' }
 
+      - name: Verify a resident player releases its launch folder
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          Add-Type @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class PlayerWindow {
+              [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+              public static extern IntPtr FindWindow(string cls, string title);
+              [DllImport("user32.dll")]
+              public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+          }
+          '@
+          $exe = (Resolve-Path release_pkg/ZeroPlayer.exe).Path
+          $media = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'media-launch')
+          $player = Start-Process $exe -ArgumentList '--daemon' -WorkingDirectory $media.FullName -PassThru
+          try {
+            if (!$player.WaitForInputIdle(15000)) { throw 'Player did not initialize' }
+            $window = [PlayerWindow]::FindWindow('ZeroPlayerMainWnd', $null)
+            [uint32]$ownerProcess = 0
+            [void][PlayerWindow]::GetWindowThreadProcessId($window, [ref]$ownerProcess)
+            if ($ownerProcess -ne $player.Id) { throw 'Player daemon window is missing' }
+            Rename-Item -LiteralPath $media.FullName -NewName 'media-renamed' -ErrorAction Stop
+            if ($player.HasExited) { throw 'Player exited before the folder was renamed' }
+            Start-Process $exe -ArgumentList '--quit' -Wait
+            if (!$player.WaitForExit(7000)) { throw 'Player did not exit cleanly' }
+          } finally {
+            if (!$player.HasExited) { Stop-Process -Id $player.Id -Force }
+          }
+
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
         with:
