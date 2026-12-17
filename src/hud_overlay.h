@@ -561,7 +561,8 @@ public:
                                        static_cast<int>(1080 * scale));
         int targetW = state_.isStaticImage ? static_cast<int>(560 * scale) : desiredVideoW;
         int width = (std::min)(targetW, ownerW - static_cast<int>(24 * scale));
-        int height = static_cast<int>((state_.isStaticImage ? 48 : 74) * scale);
+        const bool compact = player_layout::compactPlayback(state_.isStaticImage, state_.hasFile, state_.clipActive);
+        int height = static_cast<int>((state_.isStaticImage ? 48 : compact ? 58 : 74) * scale);
         if (width < 54 * scale || owner.bottom - owner.top < height + 16 * scale) return {};
         LONG x = owner.left + (ownerW - width) / 2;
         LONG bottom = owner.bottom - static_cast<int>(16 * scale);
@@ -671,7 +672,7 @@ private:
     RECT rcNext_{};
     RECT rcSpeed_{};
     RECT rcPlaylist_{};
-    RECT rcClip_{}, rcSave_{}, rcClipOptions_{};
+    RECT rcClip_{}, rcSave_{}, rcClipOptions_{}, rcMore_{};
     int draggedEdge_ = 0;
     uint64_t draggedMedia_ = 0;
     RECT rcMute_{};
@@ -751,11 +752,15 @@ private:
         dcTarget_->Clear(D2D1::ColorF(0, 0, 0, 0.0f));
 
         ID2D1SolidColorBrush* br = nullptr;
-        // Authentic Windows 11 Fluent Dark Flyout (#242424, 92% opacity, 8px corner radius)
-        dcTarget_->CreateSolidColorBrush(D2D1::ColorF(0.141f, 0.141f, 0.141f, 0.93f), &br);
+        const bool compact = player_layout::compactPlayback(state_.isStaticImage, state_.hasFile, state_.clipActive);
+        dcTarget_->CreateSolidColorBrush(
+            compact ? D2D1::ColorF(0.060f, 0.071f, 0.090f, 0.91f)
+                    : D2D1::ColorF(0.141f, 0.141f, 0.141f, 0.93f), &br);
+        if (!br) { dcTarget_->EndDraw(); return; }
 
+        float radius = (compact ? 12.0f : 8.0f) * s;
         D2D1_ROUNDED_RECT surface = D2D1::RoundedRect(
-            D2D1::RectF(1.0f, 1.0f, w - 1.0f, h - 1.0f), 8.0f * s, 8.0f * s);
+            D2D1::RectF(1.0f, 1.0f, w - 1.0f, h - 1.0f), radius, radius);
         dcTarget_->FillRoundedRectangle(surface, br);
 
         br->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.085f));
@@ -800,13 +805,14 @@ private:
         if (state_.isStaticImage) {
             rcSeek_ = { 0, 0, 0, 0 };
         } else {
-            float seekY = 17.0f * s;
+            float seekY = (compact ? 11.0f : 17.0f) * s;
             float seekL = padX;
             float seekR = w - padX;
-            rcSeek_ = { (LONG)seekL, (LONG)(seekY - 11*s), (LONG)seekR, (LONG)(seekY + 11*s) };
+            const float seekTargetHalf = (compact ? 10.0f : 11.0f) * s;
+            rcSeek_ = { (LONG)seekL, (LONG)(seekY - seekTargetHalf), (LONG)seekR, (LONG)(seekY + seekTargetHalf) };
 
             bool activeSeek = (hoverButton == 6 || draggingSeek);
-            float trackH = activeSeek ? 4.0f * s : 3.0f * s;
+            const float trackH = (activeSeek ? 4.0f : compact ? 2.0f : 3.0f) * s;
 
             D2D1_ROUNDED_RECT trackBg = D2D1::RoundedRect(
                 D2D1::RectF(seekL, seekY - trackH * 0.5f, seekR, seekY + trackH * 0.5f),
@@ -866,17 +872,20 @@ private:
 
         // --- Main Control Row (Bottom Tier in Video Mode; Single Row in Photo Mode) ---
         float ctlH = 30.0f * s;
-        float rowY = state_.isStaticImage ? (h - ctlH) * 0.5f : (34.0f * s);
+        float rowY = state_.isStaticImage ? (h - ctlH) * 0.5f : ((compact ? 22.0f : 38.0f) * s);
         float leftX = padX - 4.0f * s;
         wchar_t speedText[24];
         if (state_.isStaticImage) swprintf_s(speedText, L"%.0f%%", state_.imageZoomPct);
         else if (state_.tempRewindBoost) swprintf_s(speedText, L"\x00AB%.2gx", state_.rewindSpeed);
         else if (state_.tempSpeedBoost) swprintf_s(speedText, L"\x00BB%.2gx", state_.speed);
         else swprintf_s(speedText, L"%.2gx", state_.speed);
-        const float speedWidth = state_.isStaticImage ? 48.0f : (wcslen(speedText) > 3 ? 52.0f : 36.0f);
+        const bool specialSpeed = state_.speedPopupOpen || state_.tempSpeedBoost || state_.tempRewindBoost ||
+            std::fabs(state_.speed - 1.0) > 0.01;
+        const float speedWidth = state_.isStaticImage ? 48.0f : compact && !specialSpeed ? 0.0f :
+            wcslen(speedText) > 3 ? 52.0f : 36.0f;
         bool showVolume = !state_.muted && (hoverButton == 3 || GetTickCount64() < volumeRevealUntilTick_);
         auto layout = player_layout::arrangeToolbar(w / s, state_.isStaticImage,
-            state_.playlistCount > 1, speedWidth, showVolume, state_.canClip, state_.clipActive);
+            state_.playlistCount > 1, speedWidth, showVolume, state_.canClip, state_.clipActive, compact);
         auto rect = [&](player_layout::Slot slot) -> RECT {
             if (!slot.visible()) return {};
             return {static_cast<LONG>(std::lround(slot.left * s)), static_cast<LONG>(rowY),
@@ -884,6 +893,7 @@ private:
         };
 
         rcClose_ = rect(layout.close);
+        rcMore_ = rect(layout.more);
         rcFs_ = rect(layout.fullscreen);
         rcMin_ = rect(layout.minimize);
         rcPin_ = rect(layout.pin);
@@ -892,7 +902,7 @@ private:
         if (layout.save.visible()) {
             rcSave_.right -= static_cast<LONG>(21*s);
             rcClipOptions_.left = rcSave_.right;
-            drawFluentBtnBg(rcSave_, 12, false);
+            if (state_.paused) drawFluentBtnBg(rcSave_, 12, false);
             br->SetColor(D2D1::ColorF(1.f,1.f,1.f,state_.paused ? .95f : .38f));
             if (fontBtn_) dcTarget_->DrawTextW(L"导出",2,fontBtn_,
                 D2D1::RectF((float)rcSave_.left,rowY,(float)rcSave_.right,rowY+ctlH),br);
@@ -913,10 +923,16 @@ private:
         if (layout.pin.visible()) drawIconBtn(rcPin_, 9, L"\xE718", fontIconWin_, state_.topmost);
         if (layout.playlist.visible()) drawIconBtn(rcPlaylist_, 8, state_.isStaticImage ? L"\xE8B9" : L"\xE8FD",
                     fontIcon_, state_.playlistOpen, state_.hasFile);
-        if (layout.clip.visible()) drawIconBtn(rcClip_, 11, L"\xE8C6", fontIcon_, state_.clipActive);
+        if (layout.more.visible()) drawIconBtn(rcMore_, 14, L"\xE712", fontIcon_);
+        if (layout.clip.visible()) {
+            drawFluentBtnBg(rcClip_, 11, state_.clipActive);
+            br->SetColor(state_.clipActive ? accent_ : D2D1::ColorF(1, 1, 1, hoverButton == 11 ? .98f : .76f));
+            const wchar_t* title = state_.clipActive ? L"退出裁剪" : L"裁剪";
+            if (fontBtn_) dcTarget_->DrawTextW(title, (UINT32)wcslen(title), fontBtn_,
+                D2D1::RectF((float)rcClip_.left, rowY, (float)rcClip_.right, rowY + ctlH), br);
+        }
         if (layout.speed.visible()) {
-            bool active = state_.isStaticImage ? std::fabs(state_.imageZoomPct - 100.0) > 1.0 :
-                state_.speedPopupOpen || state_.tempSpeedBoost || state_.tempRewindBoost || std::fabs(state_.speed - 1.0) > 0.01;
+            bool active = state_.isStaticImage ? std::fabs(state_.imageZoomPct - 100.0) > 1.0 : specialSpeed;
             drawFluentBtnBg(rcSpeed_, 7, active);
             br->SetColor(active ? accent_ : D2D1::ColorF(1, 1, 1, 0.82f));
             if (fontBtn_) dcTarget_->DrawTextW(speedText, (UINT32)wcslen(speedText), fontBtn_,
@@ -960,6 +976,13 @@ private:
             }
         } else {
             if (layout.prev.visible()) drawIconBtn(rcPrev_, 0, L"\xE892", fontIcon_);
+            if (compact) {
+                const auto button = D2D1::RoundedRect(
+                    D2D1::RectF((float)rcPlay_.left, rowY, (float)rcPlay_.right, rowY + ctlH),
+                    8.0f * s, 8.0f * s);
+                br->SetColor(D2D1::ColorF(1, 1, 1, .09f));
+                dcTarget_->FillRoundedRectangle(button, br);
+            }
             drawIconBtn(rcPlay_, 1, (state_.hasFile && !state_.paused) ? L"\xE769" : L"\xE768", fontIcon_);
             if (layout.next.visible()) drawIconBtn(rcNext_, 2, L"\xE893", fontIcon_);
 
@@ -985,11 +1008,10 @@ private:
                 }
                 leftX += timeW + 6.0f * s;
 
-                // Subtle calm secondary title if window has comfortable room
-                if (fontText_ && infoEnd > leftX + 70.0f * s && !state_.title.empty()) {
-                    std::wstring subTitle = state_.isHdr ? (L"HDR  ·  " + state_.title) : state_.title;
-                    br->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.46f));
-                    dcTarget_->DrawTextW(subTitle.c_str(), (UINT32)subTitle.size(), fontText_,
+                if (fontText_ && state_.clipActive && infoEnd > leftX + (state_.paused ? 150.0f : 88.0f) * s) {
+                    const wchar_t* help = state_.paused ? L"Q 剪前  ·  W 剪后  ·  E 标记" : L"暂停后可裁剪";
+                    br->SetColor(D2D1::ColorF(1, 1, 1, .62f));
+                    dcTarget_->DrawTextW(help, (UINT32)wcslen(help), fontText_,
                         D2D1::RectF(leftX, rowY, infoEnd, rowY + ctlH), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 }
             }
@@ -1001,6 +1023,7 @@ private:
 
     int hitTest(POINT pt) const {
         if (PtInRect(&rcClose_, pt)) return 5;
+        if (PtInRect(&rcMore_, pt)) return 14;
         if (PtInRect(&rcFs_, pt)) return 4;
         if (PtInRect(&rcMin_, pt)) return 10;
         if (PtInRect(&rcPin_, pt)) return 9;
@@ -1131,7 +1154,7 @@ private:
             } else if (hit == 2) {
                 self->fire(HudAction::NextFile);
             } else if (hit == 12) {
-                self->fire(HudAction::SaveClip);
+                if (self->state_.paused) self->fire(HudAction::SaveClip);
             } else if (hit == 13) {
                 self->fire(HudAction::ClipOptions);
             } else if (hit == 11) {
@@ -1144,6 +1167,11 @@ private:
                 self->fire(HudAction::ToggleMute);
             } else if (hit == 9) {
                 self->fire(HudAction::ToggleTopmost);
+            } else if (hit == 14) {
+                // Reuse the player's existing menu and commands, without loading a new UI component.
+                POINT anchor{self->rcMore_.left, self->rcMore_.bottom};
+                MapWindowPoints(hwnd, self->ownerHwnd, &anchor, 1);
+                PostMessageW(self->ownerHwnd, WM_RBUTTONUP, 0, MAKELPARAM(anchor.x, anchor.y));
             } else if (hit == 10) {
                 self->fire(HudAction::MinimizeWindow);
             } else if (hit == 4) {
@@ -1161,7 +1189,9 @@ private:
                 self->fire(self->state_.isStaticImage ? HudAction::ResetImageZoom : HudAction::ResetSpeed);
                 return 0;
             }
-            break;
+            MapWindowPoints(hwnd, self->ownerHwnd, &pt, 1);
+            PostMessageW(self->ownerHwnd, WM_RBUTTONUP, 0, MAKELPARAM(pt.x, pt.y));
+            return 0;
         }
         case WM_MBUTTONDOWN: case WM_XBUTTONDOWN:
             return SendMessageW(self->ownerHwnd,msg,wParam,lParam);

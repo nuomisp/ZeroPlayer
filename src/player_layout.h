@@ -11,20 +11,25 @@ struct Slot {
 };
 
 struct Toolbar {
-    Slot prev, play, next, close, fullscreen, minimize, pin, playlist, speed, volume, clip, save;
+    Slot prev, play, next, close, fullscreen, minimize, pin, playlist, speed, volume, clip, save, more;
     float infoEnd = 0;
     bool volumeNumber = false;
 };
 
+inline bool compactPlayback(bool photo, bool hasFile, bool editing) {
+    return !photo && hasFile && !editing;
+}
+
 inline Toolbar arrangeToolbar(float width, bool photo, bool siblings,
-                              float speedWidth, bool wantVolumeNumber, bool canClip = false, bool editing = false) {
+                              float speedWidth, bool wantVolumeNumber, bool canClip = false, bool editing = false, bool compact = false) {
     Toolbar bar;
     float center = width * 0.5f;
     float limit = 10;
     if (!photo) {
         bar.play = {center - 17, center + 17};
         float half = 17;
-        if (siblings && width >= 110) {
+        // Narrow video layouts prefer settings/editing over sibling arrows (also in the menu).
+        if (siblings && width >= (editing ? 480 : compact ? 400 : 110)) {
             bar.prev = {center - 51, center - 19};
             bar.next = {center + 19, center + 51};
             half = 51;
@@ -41,15 +46,26 @@ inline Toolbar arrangeToolbar(float width, bool photo, bool siblings,
         available -= size + 2;
         return true;
     };
+    const float clipWidth = editing ? 60.0f : compact ? 46.0f : 32.0f;
+    // The concise playback row keeps the menu reachable even when narrow.
+    // In edit mode reserve the exit and export first; these use the same actions as before.
+    bool clip = editing && !photo && canClip && reserve(clipWidth);
+    const float saveWidth = 60.0f;
+    bool save = editing && reserve(saveWidth);
     bool close = reserve(36);
-    bool clip = !photo && canClip && reserve(32);
-    bool save = editing && reserve(64);
-    bool list = reserve(32);
-    bool speed = reserve(speedWidth);
+    bool more = (compact || editing) && reserve(31);
+    if (!editing) clip = !photo && canClip && reserve(clipWidth);
+    const bool concise = compact || editing;
+    bool list = !concise && reserve(32);
+    bool speed = !concise && speedWidth > 0 && reserve(speedWidth);
     bool volume = !photo && reserve(32);
     bool fullscreen = reserve(31);
-    bool minimize = reserve(31);
-    bool pin = reserve(31);
+    if (concise) {
+        list = siblings && reserve(32);
+        speed = speedWidth > 0 && reserve(speedWidth);
+    }
+    bool minimize = !compact && !editing && reserve(31);
+    bool pin = !compact && !editing && reserve(31);
     bar.volumeNumber = volume && wantVolumeNumber && available >= 26;
     auto place = [&](Slot& slot, bool show, float size) {
         if (!show) return;
@@ -57,11 +73,12 @@ inline Toolbar arrangeToolbar(float width, bool photo, bool siblings,
         right -= size + 2;
     };
     place(bar.close, close, 36);
+    place(bar.more, more, 31);
     place(bar.fullscreen, fullscreen, 31);
     place(bar.minimize, minimize, 31);
     place(bar.pin, pin, 31);
-    place(bar.save, save, 64);
-    place(bar.clip, clip, 32);
+    place(bar.save, save, saveWidth);
+    place(bar.clip, clip, clipWidth);
     place(bar.playlist, list, 32);
     place(bar.speed, speed, speedWidth);
     place(bar.volume, volume, bar.volumeNumber ? 58 : 32);
