@@ -264,6 +264,9 @@ public:
     // Window & First-Frame Gate states
     bool windowRevealed_ = false;
     bool inStandby_ = true;
+    bool preferMaximized_ = false;
+    static constexpr wchar_t windowPrefsKey_[] = L"Software\\ZeroPlayer";
+    static constexpr wchar_t maximizedValue_[] = L"WindowMaximized";
     bool awaitingFirstFrame_ = false;
     bool firstFramePresented_ = false;
     bool waitingSwapChainSettle_ = false;
@@ -585,6 +588,13 @@ public:
             return false;
         }
 
+        if (!comparison_) {
+            DWORD saved = 0, bytes = sizeof(saved);
+            if (RegGetValueW(HKEY_CURRENT_USER, windowPrefsKey_, maximizedValue_,
+                             RRF_RT_REG_DWORD, nullptr, &saved, &bytes) == ERROR_SUCCESS) {
+                preferMaximized_ = saved == 1;
+            }
+        }
         if (!createWindows()) return false;
         if (!initMpvEngine()) return false;
 
@@ -1268,6 +1278,25 @@ private:
         return (oldW != targetW || oldH != targetH);
     }
 
+    // Set size while still cloaked so the first revealed frame has the final geometry.
+    void showWindowForOpen() {
+        if (!comparison_ && preferMaximized_) {
+            if (!IsWindowVisible(hwndMain_) || !IsZoomed(hwndMain_)) {
+                ShowWindow(hwndMain_, SW_SHOWMAXIMIZED);
+            }
+        } else if (!IsWindowVisible(hwndMain_)) {
+            ShowWindow(hwndMain_, SW_SHOWNOACTIVATE);
+        }
+    }
+
+    void rememberWindowMode(bool maximized) {
+        if (comparison_ || !windowRevealed_ || quitting_ || preferMaximized_ == maximized) return;
+        preferMaximized_ = maximized;
+        const DWORD value = maximized ? 1 : 0;
+        RegSetKeyValueW(HKEY_CURRENT_USER, windowPrefsKey_, maximizedValue_,
+                        REG_DWORD, &value, sizeof(value));
+    }
+
     void forceBringToFront() {
         if (!hwndMain_) return;
         if (IsIconic(hwndMain_)) ShowWindow(hwndMain_, SW_RESTORE);
@@ -1291,9 +1320,7 @@ private:
         loadFailed_ = false;
         hudState_.title.clear();
         centerAndFitWindow(960, 540, false);
-        if (!IsWindowVisible(hwndMain_)) {
-            ShowWindow(hwndMain_, SW_SHOWNOACTIVATE);
-        }
+        showWindowForOpen();
         forceBringToFront();
         setWindowCloak(false);
         windowRevealed_ = true;
@@ -1498,9 +1525,7 @@ private:
 
         if (!windowRevealed_) {
             setWindowCloak(true);
-            if (!IsWindowVisible(hwndMain_)) {
-                ShowWindow(hwndMain_, SW_SHOWNOACTIVATE);
-            }
+            showWindowForOpen();
             GetCursorPos(&lastCursorPt_);
             idleAnchorPt_ = lastCursorPt_;
             hud_.hideImmediate();
@@ -2906,6 +2931,9 @@ private:
             if (!self->isFullscreen_) {
                 bool zoomed = (wParam == SIZE_MAXIMIZED) || IsZoomed(hwnd);
                 self->hudState_.fullscreen = zoomed;
+                if (wParam == SIZE_MAXIMIZED || wParam == SIZE_RESTORED) {
+                    self->rememberWindowMode(zoomed);
+                }
                 DWORD corner = zoomed ? 1 : 2;
                 DwmSetWindowAttribute(hwnd, 33, &corner, sizeof(corner));
             }
